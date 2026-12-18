@@ -113,4 +113,4 @@ It is learned on the other hours and applied to the hour left out. It cannot tel
 - The data-learned correction should not be used: it would need 5 to 18 times more motion than the IMU measures, so mostly it removes real wind.
 - Keep the IMU as a monitor; do not correct the sonic.
 
-**Limits.** One day, one tower, winds up to 13.8 m/s. The sonic files are not tilt-corrected (the raw-versus-corrected comparison is unaffected). The timing offset is uncertain to about ±200 ms. The correction assumes the sonic moves rigidly with the IMU; a flexing boom could raise the platform motion by at most 1.6×.
+**Limits.** One day, one tower, winds up to 13.8 m/s. The sonic files are not tilt-corrected (the raw-versus-corrected comparison is unaffected). The timing offset is uncertain to about ±200 ms. The correction assumes the sonic moves rigidly with the IMU.
