@@ -1,0 +1,22 @@
+AC001 IMU vs sonic 32m_tt
+IMU file(s): AC001_20261217a.txt, AC001_20261217b.txt
+Record: 2026-12-17 00:00:00 to 23:59:59 UTC, 24.0 hours, 48 complete 30-minute windows
+Sonic winds: instrument coordinates
+Orientation: IMU x = sonic -u, IMU y = sonic -v, IMU z = sonic +w (fixed by the mounting). The winds are in instrument coordinates, so the correction is applied in the sonic's own axes and needs no heading.   Compass bearings, used only for wind directions: Vaz = 267 deg (built-in installation value (NCAR's angle for this sonic) = 267), so sonic +u points to 357 deg (N), sonic +v to 267 deg (W) and IMU +x (toward the sonic head) to 177 deg (S).
+30-minute mean wind 0.1 to 13.8 m/s; u* 0.08 to 0.95 m/s
+IMU shaking (1 to 10 Hz) 12 to 234 mm/s2; correlation with wind speed r = 0.95
+IMU time stamps are 626 ms late (31 of 192 estimates kept)
+IMU resonances (Hz): x 0.44, y 2.59, z 4.38
+Coherence peaks (chance level 0.001): u-ax 0.20 at 0.23 Hz; v-ay 0.14 at 2.99 Hz; w-az 0.19 at 3.88 Hz
+Isotropy test S_w/S_u = 1.09, S_v/S_u = 1.20 (isotropic turbulence: 1.33)
+Wind fluctuation RMS (0.2 to 10 Hz): u 342, v 318, w 321 mm/s
+Platform velocity at the sonic centre:  u 14.9, v 14.9, w 7.6 mm/s   (share of wind variance: u 0.239%, v 0.166%, w 0.055%)
+A flexing boom could raise that by at most about 1.6x
+Motion the data-learned fit would need: u 82, v 232, w 73 mm/s (5x, 16x, 10x the measured)
+Share of the momentum flux carried above 0.5 Hz: 4.0%
+Effect of the physical correction per window: u* median -0.005% (largest 0.42%), TKE median +0.003% (largest 0.10%)
+Effect of the data-learned correction per window: u* median -0.001% (largest 1.44%), TKE median -0.003% (largest 0.22%)
+Change in wind power after the correction, 1 to 6 Hz, strongest-wind windows:  physical u +1.01%, v +0.30%, w +0.31%;  data-learned u -3.0%, v -0.5%, w -0.8%
+30-second example (2026-12-17 20:41:17 UTC): platform motion RMS u 2.7, v 18.7, w 6.6 mm/s; a data-learned fit would predict u 18, v 94, w 42 mm/s from the IMU
+VERDICT: tower motion is negligible for these data (under 0.5% of the wind variance, under 1% effect on u*).
+The data-learned correction would need at least 5x more motion than measured, so what it removes is mostly real wind that moves the tower.
