@@ -3,6 +3,8 @@
 **Question.** Does the tower's motion contaminate the sonic's wind, and is it worth correcting with the IMU?
 **Answer.** No. Over 24 hours (30-minute mean wind 0.1 to 13.8 m/s) the correction changes u* by 0.005% in a typical half hour and 0.42% in the worst one.
 
+**Note.**  Sonic-Comp-Results/ac001_apply_correction.py Is just the corrections application to a nCDF without plot generations.
+
 ## Setup
 
 - **IMU:** AC001 (accelerometer + gyro, 60 samples/s) on the boom of the 32 m sonic. Two files, 24 h, 48 half-hour windows.
