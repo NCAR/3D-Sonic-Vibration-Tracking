@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sonic on the boom: wind and IMU motion</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0e1620; color: #e8eef5; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #wrap { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #hud { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #panel { position: absolute; right: 12px; top: 12px; width: 262px; padding: 10px 12px 12px; background: rgba(14, 22, 32, .86);
+           border: 1px solid #2b3d52; border-radius: 8px; font-size: 13px; line-height: 1.35; max-height: calc(100% - 150px); overflow-y: auto; }
+  #panel h1 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  #panel label { display: block; margin: 7px 0 2px; color: #a9b8c8; font-size: 12px; }
+  #panel input[type=range], #panel select { width: 100%; }
+  #panel select, #panel button { background: #1b2a3b; color: #e8eef5; border: 1px solid #35506b; border-radius: 5px; padding: 4px 6px; font-size: 13px; }
+  #panel button { cursor: pointer; }
+  #panel button:hover { background: #24384f; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+  .row button { flex: 1 1 auto; }
+  .chk { display: inline-block; width: 50%; margin: 3px 0; color: #e8eef5; font-size: 12.5px; }
+  .chk input { vertical-align: middle; margin-right: 4px; }
+  #kval { color: #ffb454; font-weight: 700; }
+  #note { margin-top: 8px; color: #8da2b6; font-size: 11.5px; }
+  #err { position: absolute; left: 12px; top: 12px; color: #ff8a8a; font-size: 13px; display: none; background: rgba(60,10,10,.85); padding: 8px 10px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="wrap"></div>
+<canvas id="hud"></canvas>
+<div id="err"></div>
+<div id="panel">
+  <h1>Sonic on the boom</h1>
+  <label>Clip</label>
+  <select id="clipSel"></select>
+  <div class="row"><button id="btnLoad">Load clip (.json)</button><input id="file" type="file" accept=".json,application/json" style="display:none"></div>
+  <div class="row"><button id="btnPlay">Pause</button><button id="btnRec" title="Plays the clip once and saves it as a video (WebM)">Record video</button></div>
+  <label>Time: <span id="tval">0.0 s</span></label>
+  <input id="tSlider" type="range" min="0" max="1000" value="0">
+  <label>Playback speed</label>
+  <select id="speedSel"><option value="0.1">0.1x</option><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x (real time)</option><option value="2">2x</option></select>
+  <label>Motion exaggeration: <span id="kval">x10</span> <span style="color:#8da2b6">(maximum 10)</span></label>
+  <input id="kSlider" type="range" min="10" max="100" value="100">
+  <label>Particle speed (visual only)</label>
+  <input id="advSlider" type="range" min="5" max="100" value="35">
+  <div style="margin-top:6px">
+    <span class="chk"><label style="display:inline;margin:0"><input type="checkbox" id="oArrow" checked>Wind arrow</label></span><span class="chk"><label style="display:inline;margin:0"><input type="checkbox" id="oPart" checked>Wind streaks</label></span>
+    <span class="chk"><label style="display:inline;margin:0"><input type="checkbox" id="oTrail" checked>Head trace</label></span><span class="chk"><label style="display:inline;margin:0"><input type="checkbox" id="oGust">Gusts only</label></span>
+    <span class="chk"><label style="display:inline;margin:0"><input type="checkbox" id="oAxes" checked>Sonic axes</label></span>
+  </div>
+  <label>View</label>
+  <div class="row"><button data-view="obl">Oblique</button><button data-view="side">From west</button><button data-view="top">Top (N up)</button><button data-view="close">Sonic close-up</button><button data-view="clamp">Clamp close-up</button></div>
+  <div class="row"><button id="btnRoll" title="If the sonic head looks turned the wrong way, rotate it 90 degrees about the boom">Roll sonic 90&deg;</button></div>
+  <div id="note">Drag to orbit, wheel to zoom, space to pause. Model: your CAD boom and CSAT3A; the tower and the IMU marker are schematic. The boom is clamped: the tower sways (below 1 Hz) and carries it, and all other motion is the boom bending just beyond the clamp, with the sonic and its mount rigid on the end. A bend close to the clamp is what the IMU&rsquo;s rotation-versus-displacement ratio fits (rigid pivot 0.75, bending beam 1.26, measured 0.7 mrad/mm).</div>
+</div>
+
+<script>/*@@THREE@@*/</script>
+<script>/*@@ORBIT@@*/</script>
+<script>
+(function () {
+'use strict';
+var CLIPS = /*@@CLIPS@@*/;
+
+function $(id) { return document.getElementById(id); }
+var errTimer = null;
+function fail(msg) { var e = $('err'); e.style.display = 'block'; e.textContent = msg; clearTimeout(errTimer); errTimer = setTimeout(function () { e.style.display = 'none'; }, 5000); }
+if (typeof THREE === 'undefined') { fail('three.js did not load.'); return; }
+
+// ------------------------------------------------------------------ geometry constants (metres, boom axes: x toward the head, y left, z up, origin at the clamp edge)
+var L = 1.8302, X_IMU = 1.3349, HT = 7.5, HABOVE = 0.9, TOWER_SIDE = 0.457, XP = 0.15;   // XP: where the bent boom becomes straight again (the effective pivot)
+var MESH = /*@@MESH@@*/;
+
+// ------------------------------------------------------------------ state
+var clip = null, A = null, N = 0, fps = 30, dur = 0, t = 0, playing = true, speed = 1, K = 10, adv = 0.35;
+var opt = { arrow: true, part: true, trail: true, gust: false, axes: true };
+var recording = null;
+
+// ------------------------------------------------------------------ three.js scene
+var wrap = $('wrap');
+var FAST = /[?&]fast\b/.test(window.location.search);          // boom_viewer.html?fast : no antialiasing, no extra pixel density (for computers without a graphics card)
+var renderer = new THREE.WebGLRenderer({ antialias: !FAST, preserveDrawingBuffer: true });
+renderer.setPixelRatio(FAST ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+wrap.appendChild(renderer.domElement);
+var scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0e1620);
+scene.fog = new THREE.Fog(0x0e1620, 18, 60);
+var camera = new THREE.PerspectiveCamera(40, 1, 0.03, 300);
+camera.up.set(0, 0, 1);
+var controls = new THREE.OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true; controls.dampingFactor = 0.12;
+scene.add(new THREE.HemisphereLight(0xdbe9ff, 0x2a3a4a, 1.0));
+var sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(4, -6, 9); scene.add(sun);
+var fill = new THREE.DirectionalLight(0x9fc4ff, 0.45); fill.position.set(-5, 6, 2); scene.add(fill);
+
+var boomGroup = new THREE.Group();            // the boom's axes, rotated so local +x points along the compass bearing of the boom
+scene.add(boomGroup);
+var ground = new THREE.GridHelper(24, 24, 0x35506b, 0x1d2c3d);
+ground.rotation.x = Math.PI / 2; ground.position.z = -HT; scene.add(ground);
+
+function label(text, color, size) {
+  var c = document.createElement('canvas'); c.width = 128; c.height = 64;
+  var g = c.getContext('2d'); g.font = 'bold 44px system-ui, sans-serif'; g.fillStyle = color; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, 64, 34);
+  var sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false }));
+  sp.scale.set(size * 2, size, 1); return sp;
+}
+[['N', 0, 11.5], ['S', 0, -11.5], ['E', 11.5, 0], ['W', -11.5, 0]].forEach(function (d) { var s = label(d[0], '#6f8aa6', 0.9); s.position.set(d[1], d[2], -HT + 0.05); scene.add(s); });
+
+// ---- the CAD: boom tube and CSAT3A, already in the boom's axes (metres)
+function b64(str) { var bin = atob(str), u8 = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i); return u8; }
+function meshFrom(body) {
+  var p16 = new Int16Array(b64(body.pos).buffer), n8 = new Int8Array(b64(body.nrm).buffer), idx = new Uint16Array(b64(body.idx).buffer);
+  var pos = new Float32Array(p16.length), nrm = new Float32Array(n8.length), i;
+  for (i = 0; i < p16.length; i++) pos[i] = p16[i] * 1e-4;
+  for (i = 0; i < n8.length; i++) nrm[i] = n8[i] / 127;
+  var g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3)); g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+var beam = new THREE.Group(); boomGroup.add(beam);        // everything on the boom: carried by the tower top (sway)
+// box tube (38.6 x 44.4 mm like the CAD): fixed in the clamp for x <= 0, then bends smoothly; rings are dense near the clamp
+var TUBE_W = 0.0386, TUBE_H = 0.0444, TUBE_CH = 0.005, TUBE_X0 = -0.2057, TUBE_X1 = 1.4467;
+var tubeX = [TUBE_X0, -0.1, 0];
+for (var q = 1; q <= 14; q++) tubeX.push(0.025 * q);
+for (var q2 = 0.45; q2 < TUBE_X1 - 0.05; q2 += 0.1) tubeX.push(q2);
+tubeX.push(TUBE_X1);
+var prof = [], hw = TUBE_W / 2, hh = TUBE_H / 2, c = TUBE_CH;
+[[hw - c, hh], [-hw + c, hh], [-hw, hh - c], [-hw, -hh + c], [-hw + c, -hh], [hw - c, -hh], [hw, -hh + c], [hw, hh - c]].forEach(function (p) { prof.push(p); });
+var tubePos = new Float32Array(tubeX.length * prof.length * 3), tubeIdx = [];
+tubeX.forEach(function (x, i) { prof.forEach(function (p, j) { var o = 3 * (i * prof.length + j); tubePos[o] = x; tubePos[o + 1] = p[0]; tubePos[o + 2] = p[1]; }); });
+for (var i2 = 0; i2 + 1 < tubeX.length; i2++) for (var j2 = 0; j2 < prof.length; j2++) {
+  var j3 = (j2 + 1) % prof.length, a0 = i2 * prof.length + j2, a1 = i2 * prof.length + j3, b0 = (i2 + 1) * prof.length + j2, b1 = (i2 + 1) * prof.length + j3;
+  tubeIdx.push(a0, b0, a1, a1, b0, b1);
+}
+var tubeGeo = new THREE.BufferGeometry();
+tubeGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(tubePos), 3)); tubeGeo.setIndex(tubeIdx);
+var tubeBase = tubePos.slice();
+var boomMesh = new THREE.Mesh(tubeGeo, new THREE.MeshStandardMaterial({ color: 0xc3ccd6, metalness: 0.35, roughness: 0.45, flatShading: true, side: THREE.DoubleSide }));
+boomMesh.frustumCulled = false; beam.add(boomMesh);
+// the CSAT3A (CAD) with its mount, the IMU and the sonic axes ride rigidly on the end of the bent boom: they rotate about the point XP
+var pivot = new THREE.Group(); pivot.position.set(XP, 0, 0); beam.add(pivot);
+var sonicMesh = new THREE.Mesh(meshFrom(MESH.bodies['Body1']), new THREE.MeshStandardMaterial({ color: 0x56657a, metalness: 0.25, roughness: 0.5 }));
+sonicMesh.position.set(-XP, 0, 0); pivot.add(sonicMesh);
+var roll = 0;
+var sonicCentre = new THREE.Vector3(L - XP, 0, 0);          // in the pivot group
+var axes = new THREE.Group(); axes.position.copy(sonicCentre); pivot.add(axes);      // sonic axes: +u toward the tower (-x), +v toward -y, +w up
+[['u', new THREE.Vector3(-1, 0, 0), 0xff6b6b], ['v', new THREE.Vector3(0, -1, 0), 0x6bff9a], ['w', new THREE.Vector3(0, 0, 1), 0x6bb7ff]].forEach(function (d) {
+  var len = d[0] === 'w' ? 0.34 : 0.24;
+  axes.add(new THREE.ArrowHelper(d[1], new THREE.Vector3(0, 0, 0), len, d[2], 0.05, 0.03));
+  var s = label('+' + d[0], '#' + d[2].toString(16), 0.06); s.position.copy(d[1].clone().multiplyScalar(len + 0.06)); axes.add(s);
+});
+var measVol = new THREE.Mesh(new THREE.SphereGeometry(0.05, 20, 14), new THREE.MeshBasicMaterial({ color: 0x4fd1ff, transparent: true, opacity: 0.22, depthWrite: false }));
+measVol.position.copy(sonicCentre); pivot.add(measVol);
+// the IMU is not in the CAD: a marker where the lever arm puts it (0.495 m from the sonic centre toward the tower, on top of the tube)
+var imuMark = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.035, 0.024), new THREE.MeshStandardMaterial({ color: 0xff4d4d, emissive: 0x661515 }));
+imuMark.position.set(X_IMU - XP, 0, 0.034); pivot.add(imuMark);
+var imuLab = label('IMU', '#ff8a8a', 0.05); imuLab.position.set(0, 0, 0.065); imuMark.add(imuLab);
+// displacement along the bent boom per unit end rotation: zero at the clamp, smooth ramp over 0.3 m, then straight (= rotation about XP)
+function ramp(x) { if (x <= 0) return 0; if (x >= 0.3) return x - XP; var u = x / 0.3; return 0.3 * (u * u * u - u * u * u * u / 2); }
+
+// ---- clamp and the triangular lattice tower; the boom runs parallel to one side of the triangle, clamped to the leg at its end
+var clampGroup = new THREE.Group(); boomGroup.add(clampGroup);
+var clampBlock = new THREE.Mesh(new THREE.BoxGeometry(0.2032, 0.08, 0.08), new THREE.MeshStandardMaterial({ color: 0x4a5663, metalness: 0.3, roughness: 0.6 }));
+clampBlock.position.set(-0.1016, 0, 0); clampGroup.add(clampBlock);
+var towerBase = null, towerGeo = null;
+(function buildTower() {
+  var ax = -0.103, ay = -0.045, s = TOWER_SIDE, legs = [[ax, ay], [ax - s, ay], [ax - s / 2, ay - s * Math.sqrt(3) / 2]];
+  var pos = [], nrm = [], idx = [], SIDES = 6;
+  function prism(p0, p1, r) {
+    var d = new THREE.Vector3().subVectors(p1, p0).normalize(), u = new THREE.Vector3(0, 0, 1);
+    if (Math.abs(d.z) > 0.9) u.set(1, 0, 0);
+    var e1 = new THREE.Vector3().crossVectors(d, u).normalize(), e2 = new THREE.Vector3().crossVectors(d, e1).normalize(), base = pos.length / 3, k, a, n;
+    for (k = 0; k < SIDES; k++) {
+      a = 2 * Math.PI * k / SIDES; n = e1.clone().multiplyScalar(Math.cos(a)).add(e2.clone().multiplyScalar(Math.sin(a)));
+      [p0, p1].forEach(function (p) { pos.push(p.x + n.x * r, p.y + n.y * r, p.z + n.z * r); nrm.push(n.x, n.y, n.z); });
+    }
+    for (k = 0; k < SIDES; k++) { var k2 = (k + 1) % SIDES, a0 = base + 2 * k, a1 = base + 2 * k + 1, b0 = base + 2 * k2, b1 = base + 2 * k2 + 1; idx.push(a0, b0, a1, a1, b0, b1); }
+  }
+  var V3 = function (l, z) { return new THREE.Vector3(legs[l][0], legs[l][1], z); };
+  var zs = [], z = -HT; while (z < HABOVE - 0.01) { zs.push(z); z += s; } zs.push(HABOVE);
+  legs.forEach(function (l, i) { prism(V3(i, -HT), V3(i, HABOVE), 0.024); });
+  for (var k = 0; k < zs.length; k++) {
+    [[0, 1], [1, 2], [2, 0]].forEach(function (e) { prism(V3(e[0], zs[k]), V3(e[1], zs[k]), 0.01); });
+    if (k + 1 < zs.length) [[0, 1], [1, 2], [2, 0]].forEach(function (e) { var f = (k % 2 === 0) ? e : [e[1], e[0]]; prism(V3(f[0], zs[k]), V3(f[1], zs[k + 1]), 0.01); });
+  }
+  towerGeo = new THREE.BufferGeometry();
+  towerGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3)); towerGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nrm), 3)); towerGeo.setIndex(idx);
+  towerBase = new Float32Array(pos);
+  boomGroup.add(new THREE.Mesh(towerGeo, new THREE.MeshStandardMaterial({ color: 0x8795a5, metalness: 0.3, roughness: 0.55 })));
+})();
+
+// ---- wind arrow (world frame), streaks, head trace
+var arrow = new THREE.Group(); scene.add(arrow);
+var arrowMat = new THREE.MeshBasicMaterial({ color: 0x4fd1ff });
+var shaftGeo = new THREE.CylinderGeometry(0.014, 0.014, 1, 10); shaftGeo.translate(0, 0.5, 0);
+var coneGeo = new THREE.ConeGeometry(0.05, 0.18, 16); coneGeo.translate(0, 0.09, 0);
+var shaft = new THREE.Mesh(shaftGeo, arrowMat), cone = new THREE.Mesh(coneGeo, arrowMat); arrow.add(shaft); arrow.add(cone);
+var Y_AXIS = new THREE.Vector3(0, 1, 0);
+var M = 320, HX = 6, HY = 6, HZ = 3;
+var pPos = new Float32Array(M * 3);
+var lineGeo = new THREE.BufferGeometry(); lineGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(M * 6), 3));
+var streaks = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: 0x8fd8ff, transparent: true, opacity: 0.38 })); streaks.frustumCulled = false; scene.add(streaks);
+var TRAIL = 150;
+var trailGeo = new THREE.BufferGeometry(); trailGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL * 3), 3));
+var trail = new THREE.Line(trailGeo, new THREE.LineBasicMaterial({ color: 0xffa13d })); trail.frustumCulled = false; scene.add(trail);
+var centre = new THREE.Vector3();
+
+// ------------------------------------------------------------------ clip handling
+function prep(data) {
+  clip = data; fps = data.meta.fps; N = data.wE.length; dur = N / fps;
+  A = { wE: data.wE, wN: data.wN, wU: data.wU, dx: data.dx, dy: data.dy, dz: data.dz, sx: data.sx, sy: data.sy, sz: data.sz, fy: data.fy, fz: data.fz };
+  var sp = [], i; for (i = 0; i < N; i++) sp.push(Math.hypot(A.wE[i], A.wN[i]));
+  A.sp = sp;
+  boomGroup.rotation.z = (90 - data.meta.boom.bearing_deg) * Math.PI / 180;
+  boomGroup.updateMatrixWorld(true);
+  centre.set(L, 0, 0).applyMatrix4(boomGroup.matrixWorld);
+  for (i = 0; i < M; i++) { pPos[3 * i] = centre.x + (Math.random() * 2 - 1) * HX; pPos[3 * i + 1] = centre.y + (Math.random() * 2 - 1) * HY; pPos[3 * i + 2] = centre.z + (Math.random() * 2 - 1) * HZ; }
+  K = Math.min(Math.max(data.meta.suggested_exaggeration || 10, 1), 10);
+  $('kSlider').value = Math.round(K * 10); $('kval').textContent = 'x' + fmtK(K);
+  t = 0; buildCharts(); setView('obl'); update(0);
+}
+function fmtK(k) { return k.toFixed(1).replace(/\.0$/, ''); }
+function lerp(a, i, f) { var i1 = Math.min(i + 1, N - 1); return a[i] + (a[i1] - a[i]) * f; }
+function sample(tt) { var x = Math.min(Math.max(tt * fps, 0), N - 1), i = Math.floor(x), f = x - i; return { i: i, f: f }; }
+
+// ------------------------------------------------------------------ per frame update
+var vTmp = new THREE.Vector3(), vHead = new THREE.Vector3();
+function stateAt(tt) {
+  var s = sample(tt), o = { i: s.i, f: s.f };
+  ['wE', 'wN', 'wU', 'dx', 'dy', 'dz', 'sx', 'sy', 'sz', 'fy', 'fz'].forEach(function (k) { o[k] = lerp(A[k], s.i, s.f); });
+  return o;
+}
+var cur = null;
+function update(dtReal) {
+  if (!clip) return;
+  var o = stateAt(t); cur = o;
+  $('tSlider').value = Math.round(t / dur * 1000); $('tval').textContent = t.toFixed(1) + ' s of ' + dur.toFixed(0) + ' s';
+  var mm = 1e-3 * K;
+  var sxm = o.sx * mm, sym = o.sy * mm, szm = o.sz * mm;
+  // tower sways (below 1 Hz): shape grows with height, equal to the sway at the boom
+  var tp = towerGeo.attributes.position.array, n = tp.length, i, z, zeta, h;
+  for (i = 0; i < n; i += 3) { z = towerBase[i + 2]; zeta = Math.min(Math.max((z + HT) / HT, 0), 1); h = zeta * zeta * (3 - zeta) / 2; tp[i] = towerBase[i] + sxm * h; tp[i + 1] = towerBase[i + 1] + sym * h; tp[i + 2] = z; }
+  towerGeo.attributes.position.needsUpdate = true;
+  clampGroup.position.set(sxm, sym, 0);
+  // the boom is clamped to the tower top: it is carried by the sway (x, y) and can only move relative to the clamp by bending.
+  // The bend carries the fast lateral motion and ALL the vertical motion (the tower itself does not move vertically).
+  beam.position.set(sxm, sym, 0);
+  var al = 1 / (L - XP), psi = o.fy * mm * al, th = (o.sz + o.fz) * mm * al, tp2 = tubeGeo.attributes.position.array, nt = tp2.length, r;
+  for (i = 0; i < nt; i += 3) { r = ramp(tubeBase[i]); tp2[i + 1] = tubeBase[i + 1] + r * psi; tp2[i + 2] = tubeBase[i + 2] + r * th; }
+  tubeGeo.attributes.position.needsUpdate = true;
+  pivot.rotation.set(0, -th, psi, 'ZYX');
+  sonicMesh.rotation.x = roll;
+  axes.visible = opt.axes;
+  // wind arrow at the head (world frame)
+  boomGroup.updateMatrixWorld(true);
+  axes.getWorldPosition(vHead);
+  var wx = o.wE, wy = o.wN, wz = o.wU, sp = Math.hypot(wx, wy, wz), mean = clip.meta.mean_wind_enu;
+  if (opt.gust) { wx -= mean[0]; wy -= mean[1]; wz -= mean[2]; }
+  var mag = Math.hypot(wx, wy, wz);
+  arrow.visible = opt.arrow && mag > 1e-3;
+  if (arrow.visible) {
+    arrow.position.copy(vHead).add(vTmp.set(0, 0, 0.42));
+    arrow.quaternion.setFromUnitVectors(Y_AXIS, vTmp.set(wx / mag, wy / mag, wz / mag));
+    var len = opt.gust ? Math.max(0.3, Math.min(1.6, mag * 0.35)) : Math.max(0.4, Math.min(1.5, sp * 0.12)), hl = 0.18;
+    shaft.scale.y = Math.max(len - hl, 0.05); cone.position.y = Math.max(len - hl, 0.05);
+    arrowMat.color.setHSL(0.6 - 0.6 * Math.min(sp / 15, 1), 0.85, 0.58);
+  }
+  // streaks: the full wind drifts past (advected at a visual rate)
+  streaks.visible = opt.part;
+  if (opt.part) {
+    var dtv = dtReal * speed * adv, sl = lineGeo.attributes.position.array, k, px, py, pz, spd = Math.max(Math.hypot(o.wE, o.wN, o.wU), 1e-3), sc = Math.min(0.5, spd * 0.045) / spd;
+    for (k = 0; k < M; k++) {
+      px = pPos[3 * k] + o.wE * dtv; py = pPos[3 * k + 1] + o.wN * dtv; pz = pPos[3 * k + 2] + o.wU * dtv;
+      if (px > centre.x + HX) px -= 2 * HX; else if (px < centre.x - HX) px += 2 * HX;
+      if (py > centre.y + HY) py -= 2 * HY; else if (py < centre.y - HY) py += 2 * HY;
+      if (pz > centre.z + HZ) pz -= 2 * HZ; else if (pz < centre.z - HZ) pz += 2 * HZ;
+      pPos[3 * k] = px; pPos[3 * k + 1] = py; pPos[3 * k + 2] = pz;
+      sl[6 * k] = px; sl[6 * k + 1] = py; sl[6 * k + 2] = pz;
+      sl[6 * k + 3] = px - o.wE * sc; sl[6 * k + 4] = py - o.wN * sc; sl[6 * k + 5] = pz - o.wU * sc;
+    }
+    lineGeo.attributes.position.needsUpdate = true;
+  }
+  // head trace over the last few seconds
+  trail.visible = opt.trail;
+  if (opt.trail) {
+    var tr = trailGeo.attributes.position.array, cnt = Math.min(TRAIL, Math.floor(t * fps) + 1), j, q, tt2;
+    for (j = 0; j < TRAIL; j++) {
+      tt2 = Math.max(t - (cnt - 1 - Math.min(j, cnt - 1)) / fps, 0);
+      q = stateAt(tt2);
+      vTmp.set(L + q.dx * mm, q.dy * mm, q.dz * mm).applyMatrix4(boomGroup.matrixWorld);
+      tr[3 * j] = vTmp.x; tr[3 * j + 1] = vTmp.y; tr[3 * j + 2] = vTmp.z;
+    }
+    trailGeo.attributes.position.needsUpdate = true;
+  }
+}
+
+// ------------------------------------------------------------------ views
+function setView(name) {
+  boomGroup.updateMatrixWorld(true);
+  var up = new THREE.Vector3(0, 0, 1), tgtL = new THREE.Vector3(L - 0.35, 0, 0), posL;
+  if (name === 'top') { tgtL.set(L * 0.7, 0, 0); }
+  else if (name === 'side') { tgtL.set(L * 0.55, 0, 0); posL = new THREE.Vector3(L * 0.55, -4.0, 0.3); }
+  else if (name === 'close') { tgtL.set(L, 0, 0); posL = new THREE.Vector3(L + 0.95, -0.85, 0.55); }
+  else if (name === 'clamp') { tgtL.set(0.25, 0, 0); posL = new THREE.Vector3(0.95, -0.9, 0.5); }
+  else posL = new THREE.Vector3(L + 1.35, -1.6, 0.8);
+  var tgt = tgtL.applyMatrix4(boomGroup.matrixWorld), pos;
+  if (name === 'top') { pos = tgt.clone().add(new THREE.Vector3(0.001, -0.001, 5.0)); up = new THREE.Vector3(0, 1, 0); }
+  else pos = posL.applyMatrix4(boomGroup.matrixWorld);
+  camera.up.copy(up); camera.position.copy(pos); controls.target.copy(tgt); controls.update();
+}
+
+// ------------------------------------------------------------------ HUD and charts
+var hud = $('hud'), hctx = hud.getContext('2d'), W = 0, H = 0, DPR = 1, chartBase = null, CH = { x: 0, y: 0, w: 0, h: 0 };
+function resize() {
+  W = window.innerWidth; H = window.innerHeight; DPR = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setSize(W, H); camera.aspect = W / H; camera.updateProjectionMatrix();
+  hud.width = W * DPR; hud.height = H * DPR; hud.style.width = W + 'px'; hud.style.height = H + 'px';
+  if (clip) buildCharts();
+}
+function seriesRange(arrs) { var lo = 1e9, hi = -1e9; arrs.forEach(function (a) { for (var i = 0; i < a.length; i++) { if (a[i] < lo) lo = a[i]; if (a[i] > hi) hi = a[i]; } }); if (hi - lo < 1e-6) { hi = lo + 1; } return [lo, hi]; }
+function drawSeries(g, arr, x0, y0, w, h, lo, hi, color, lw) {
+  g.beginPath(); g.strokeStyle = color; g.lineWidth = lw || 1.2;
+  var step = Math.max(1, Math.floor(arr.length / w));
+  for (var i = 0; i < arr.length; i += step) { var x = x0 + w * i / (arr.length - 1), y = y0 + h * (1 - (arr[i] - lo) / (hi - lo)); if (i === 0) g.moveTo(x, y); else g.lineTo(x, y); }
+  g.stroke();
+}
+function buildCharts() {
+  var h = 92, pad = 14, pw = Math.max(200, (W - 3 * pad - 280) / 2);
+  CH = { x: pad, y: H - h - 28, w: pw, h: h, x2: 2 * pad + pw };
+  chartBase = document.createElement('canvas'); chartBase.width = Math.ceil((2 * pw + 3 * pad) * DPR); chartBase.height = Math.ceil((h + 40) * DPR);
+  var g = chartBase.getContext('2d'); g.scale(DPR, DPR);
+  g.font = '11px system-ui, sans-serif';
+  // panel 1: wind speed and w
+  var r1 = seriesRange([A.sp, A.wU]);
+  g.fillStyle = 'rgba(14,22,32,.78)'; g.fillRect(0, 0, pw + 2 * pad, h + 40); g.fillRect(pw + pad, 0, pw + 2 * pad, h + 40);
+  drawSeries(g, A.sp, pad, 18, pw, h - 6, r1[0], r1[1], '#4fd1ff', 1.4);
+  drawSeries(g, A.wU, pad, 18, pw, h - 6, r1[0], r1[1], '#9aa8b6', 1);
+  g.fillStyle = '#9fb3c8'; g.fillText('wind speed (blue) and vertical wind w (grey), m/s   range ' + r1[0].toFixed(1) + ' to ' + r1[1].toFixed(1), pad, 12);
+  // panel 2: displacement x, y, z
+  var r2 = seriesRange([A.dx, A.dy, A.dz]);
+  drawSeries(g, A.dx, 2 * pad + pw, 18, pw, h - 6, r2[0], r2[1], '#ff6b6b', 1.2);
+  drawSeries(g, A.dy, 2 * pad + pw, 18, pw, h - 6, r2[0], r2[1], '#6bff9a', 1.2);
+  drawSeries(g, A.dz, 2 * pad + pw, 18, pw, h - 6, r2[0], r2[1], '#6bb7ff', 1.2);
+  g.fillStyle = '#9fb3c8'; g.fillText('sonic-centre motion, real size: x ', 2 * pad + pw, 12);
+  var xx = 2 * pad + pw + g.measureText('sonic-centre motion, real size: x ').width;
+  g.fillStyle = '#ff6b6b'; g.fillText('x', xx, 12); g.fillStyle = '#6bff9a'; g.fillText(' y', xx + 6, 12); g.fillStyle = '#6bb7ff'; g.fillText(' z', xx + 18, 12);
+  g.fillStyle = '#9fb3c8'; g.fillText('  mm   range ' + r2[0].toFixed(1) + ' to ' + r2[1].toFixed(1), xx + 28, 12);
+}
+function drawHud() {
+  hctx.setTransform(DPR, 0, 0, DPR, 0, 0); hctx.clearRect(0, 0, W, H);
+  if (!clip || !cur) return;
+  var m = clip.meta, o = cur, sp = Math.hypot(o.wE, o.wN), from = (Math.atan2(-o.wE, -o.wN) * 180 / Math.PI + 360) % 360;
+  var D = Math.hypot(o.dx, o.dy, o.dz);
+  hctx.font = '600 15px system-ui, sans-serif'; hctx.fillStyle = '#e8eef5';
+  hctx.fillText(clipLabel(), 16, 26);
+  hctx.font = '13px system-ui, sans-serif'; hctx.fillStyle = '#b8c6d6';
+  hctx.fillText(m.start_utc + ' UTC  +  ' + t.toFixed(1) + ' s   (sonic ' + m.sonic + ', instrument coordinates)', 16, 46);
+  hctx.font = '600 17px system-ui, sans-serif'; hctx.fillStyle = '#7fd3ff';
+  hctx.fillText('Wind ' + sp.toFixed(1) + ' m/s from ' + from.toFixed(0) + '\u00b0    w ' + (o.wU >= 0 ? '+' : '') + o.wU.toFixed(1) + ' m/s', 16, 74);
+  hctx.font = '13px system-ui, sans-serif'; hctx.fillStyle = '#ffd08a';
+  hctx.fillText('Sonic centre has moved (real size): x ' + sg(o.dx) + '  y ' + sg(o.dy) + '  z ' + sg(o.dz) + ' mm   |d| ' + D.toFixed(1) + ' mm', 16, 96);
+  hctx.font = '12px system-ui, sans-serif'; hctx.fillStyle = '#c9a56a';
+  hctx.fillText('= tower sway (<' + m.split_hz + ' Hz) x ' + sg(o.sx) + ' y ' + sg(o.sy) + '   +   boom bend: y ' + sg(o.fy) + ' z ' + sg(o.sz + o.fz) + ' mm (z includes the slow vertical part)', 16, 114);
+  hctx.font = '700 15px system-ui, sans-serif'; hctx.fillStyle = '#ffb454';
+  hctx.fillText('MOTION SHOWN x' + fmtK(K) + (K > 1 ? ' (exaggerated)' : ' (true size)'), 16, 138);
+  if (m.imu_shaking_mms2 < 20) { hctx.font = '13px system-ui, sans-serif'; hctx.fillStyle = '#ff9a9a'; hctx.fillText('IMU at its noise floor (' + m.imu_shaking_mms2.toFixed(0) + ' mm/s\u00b2): this motion is mostly sensor noise', 16, 160); }
+  else { hctx.font = '12px system-ui, sans-serif'; hctx.fillStyle = '#8da2b6'; hctx.fillText('IMU shaking ' + m.imu_shaking_mms2.toFixed(0) + ' mm/s\u00b2 (1-10 Hz). Motion shown: ' + m.motion_highpass_hz + ' to 12 Hz.', 16, 160); }
+  // charts
+  if (chartBase) {
+    hctx.drawImage(chartBase, 0, 0, chartBase.width, chartBase.height, CH.x - 14, CH.y - 18, chartBase.width / DPR, chartBase.height / DPR);
+    var cx = CH.x + CH.w * t / dur, cx2 = CH.x2 + CH.w * t / dur;
+    hctx.strokeStyle = '#ffffff'; hctx.lineWidth = 1;
+    hctx.beginPath(); hctx.moveTo(cx, CH.y); hctx.lineTo(cx, CH.y + CH.h - 6); hctx.moveTo(cx2, CH.y); hctx.lineTo(cx2, CH.y + CH.h - 6); hctx.stroke();
+  }
+}
+function sg(v) { return (v >= 0 ? '+' : '') + v.toFixed(1); }
+function clipLabel() { var s = $('clipSel'); return s.options.length && s.selectedIndex >= 0 ? s.options[s.selectedIndex].text : 'Clip'; }
+
+// ------------------------------------------------------------------ controls
+var sel = $('clipSel'); Object.keys(CLIPS).forEach(function (k) { var o = document.createElement('option'); o.value = k; o.textContent = CLIPS[k].label; sel.appendChild(o); });
+sel.addEventListener('change', function () { prep(CLIPS[sel.value].data); });
+$('btnLoad').addEventListener('click', function () { $('file').click(); });
+$('file').addEventListener('change', function (e) {
+  var f = e.target.files[0]; if (!f) return;
+  var r = new FileReader();
+  r.onload = function () {
+    try { var d = JSON.parse(r.result); if (!d.meta || !d.wE || !d.dx) throw new Error('not an animation file from ac001_export_animation.py');
+      var o = document.createElement('option'); o.value = 'file'; o.textContent = 'Loaded: ' + f.name; sel.appendChild(o); sel.value = 'file'; CLIPS.file = { label: o.textContent, data: d }; prep(d); }
+    catch (err) { fail('Could not read ' + f.name + ': ' + err.message); }
+  };
+  r.readAsText(f);
+});
+function setPlaying(p) { playing = p; $('btnPlay').textContent = p ? 'Pause' : 'Play'; }
+$('btnPlay').addEventListener('click', function () { setPlaying(!playing); });
+$('speedSel').addEventListener('change', function () { speed = parseFloat(this.value); });
+$('kSlider').addEventListener('input', function () { K = this.value / 10; $('kval').textContent = 'x' + fmtK(K); if (!playing) update(0); });
+$('btnRoll').addEventListener('click', function () { roll += Math.PI / 2; if (!playing) update(0); });
+$('advSlider').addEventListener('input', function () { adv = this.value / 100; });
+$('tSlider').addEventListener('input', function () { t = this.value / 1000 * dur; setPlaying(false); update(0); });
+[['oArrow', 'arrow'], ['oPart', 'part'], ['oTrail', 'trail'], ['oGust', 'gust'], ['oAxes', 'axes']].forEach(function (p) { $(p[0]).addEventListener('change', function () { opt[p[1]] = this.checked; if (!playing) update(0); }); });
+Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function (b) { b.addEventListener('click', function () { setView(b.getAttribute('data-view')); }); });
+window.addEventListener('keydown', function (e) {
+  if (e.code === 'Space') { setPlaying(!playing); e.preventDefault(); }
+  else if (e.code === 'ArrowRight') { t = Math.min(t + 1, dur - 0.01); update(0); }
+  else if (e.code === 'ArrowLeft') { t = Math.max(t - 1, 0); update(0); }
+});
+
+// ------------------------------------------------------------------ video recording (one pass, saved as WebM)
+$('btnRec').addEventListener('click', function () {
+  if (recording) { recording.mr.stop(); return; }                      // click again to stop and save early
+  if (!window.MediaRecorder) { fail('This browser cannot record video (MediaRecorder missing).'); return; }
+  var rc = document.createElement('canvas'); rc.width = renderer.domElement.width; rc.height = renderer.domElement.height;
+  var rg = rc.getContext('2d'), stream = rc.captureStream(30), chunks = [], mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+  var mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8e6 });
+  mr.ondataavailable = function (e) { if (e.data.size) chunks.push(e.data); };
+  mr.onstop = function () {
+    var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
+    a.download = 'boom_animation.webm'; document.body.appendChild(a); a.click(); a.remove(); recording = null; $('btnRec').textContent = 'Record video';
+  };
+  recording = { mr: mr, rc: rc, rg: rg }; $('btnRec').textContent = 'Stop and save';
+  t = 0; setPlaying(true); mr.start();
+});
+function recFrame() {
+  if (!recording) return;
+  recording.rg.drawImage(renderer.domElement, 0, 0); recording.rg.drawImage(hud, 0, 0, recording.rc.width, recording.rc.height);
+}
+
+// ------------------------------------------------------------------ main loop
+var last = null, frames = 0;
+function loop(ts) {
+  requestAnimationFrame(loop);
+  var dt = last === null ? 0 : Math.min((ts - last) / 1000, 0.1); last = ts;
+  if (clip && playing) {
+    t += dt * speed;
+    if (t >= dur) { t = 0; if (recording) { recFrame(); recording.mr.stop(); setPlaying(false); } }
+  }
+  if (clip && (playing || dt > 0)) update(playing ? dt : 0);
+  controls.update(); renderer.render(scene, camera); drawHud(); recFrame(); frames++;
+}
+window.addEventListener('resize', resize);
+window.__viewer = {
+  step: function (dt) { t = Math.min(t + dt, dur - 0.01); update(dt); renderer.render(scene, camera); drawHud(); },
+  seek: function (s) { t = Math.min(Math.max(s, 0), dur - 0.01); update(0); renderer.render(scene, camera); drawHud(); },
+  setK: function (k) { K = k; $('kval').textContent = 'x' + fmtK(K); update(0); },
+  pause: function () { setPlaying(false); }, play: function () { setPlaying(true); },
+  view: setView, frames: function () { return frames; }, state: function () { return { t: t, K: K, N: N, fps: fps, dur: dur, cur: cur }; },
+  opt: opt, load: function (k) { sel.value = k; prep(CLIPS[k].data); },
+  tube: function () { var p = tubeGeo.attributes.position.array, n = prof.length, out = { inside: 0, mouth: 0, end: [0, 0] }, i, j; for (i = 0; i < tubeX.length; i++) { var dy = 0, dz = 0; for (j = 0; j < n; j++) { dy = Math.max(dy, Math.abs(p[3 * (i * n + j) + 1] - tubeBase[3 * (i * n + j) + 1])); dz = Math.max(dz, Math.abs(p[3 * (i * n + j) + 2] - tubeBase[3 * (i * n + j) + 2])); } if (tubeX[i] <= 0) out.inside = Math.max(out.inside, dy, dz); if (Math.abs(tubeX[i]) < 1e-9) out.mouth = Math.max(dy, dz); if (i === tubeX.length - 1) out.end = [dy, dz]; } return out; }
+};
+resize();
+var first = Object.keys(CLIPS)[0];
+if (first) { sel.value = first; prep(CLIPS[first].data); }
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
