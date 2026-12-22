@@ -2,7 +2,7 @@
 
 An interactive 3D view of a CSAT3A sonic anemometer on its boom and lattice tower, showing the wind flowing past it and how the tower and boom move, measured with an IMU on the boom (17 December 2026).
 
-**Live page:** `https://aedwards-ncar.github.io/3D-Sonic-Sway-Viewer/`
+**Live page:** https://aedwards-ncar.github.io/3D-Sonic-Sway-Viewer/
 
 ![preview](preview.png)
 
