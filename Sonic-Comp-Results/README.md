@@ -9,7 +9,9 @@ Data: 17 Dec 2026 UTC only (16 Dec excluded by the operator).
 
 # Measuring and correcting tower and boom motion in sonic-anemometer data with a low-cost IMU: a step-by-step method, with an application to a 32 m guyed tower
 
-*Working title. Authors, affiliations, acknowledgements: to be added.*
+*Working title*
+
+Anthony A. Edwards, Claude
 
 ## Abstract
 
